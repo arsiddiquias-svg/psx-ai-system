@@ -1,7 +1,16 @@
 """
-PSX QUANT ENGINE - v9.0.1
+PSX QUANT ENGINE - v9.0.2
 ==========================
 PSX-focused quantitative decision-support terminal.
+
+CHANGELOG v9.0.2 (PSX connection failures, diagnosed from the live probe of 16-Dec-2026):
+- Probe showed: homepage 200 + token OK, then EVERY later PSX request dropped (RemoteDisconnected / no
+  response), and the app hid the real exception behind "No response". Now: the real error is recorded
+  and shown; a dropped connection resets the HTTP session (new TCP/TLS + fresh token) and retries with
+  backoff; sessions send "Connection: close" and use urllib3 retries; optional PSX_PROXY (env/secret).
+- Probe adds: server outbound IP/country, a fresh-connection test (no shared session) and a static-path
+  control, and a verdict that separates "session bug" from "PSX blocks this server's IP".
+- Per-stock history cached 30 min (EOD data) so a screener run sends far fewer requests to PSX.
 
 CHANGELOG v9.0.1 (fixes found from live screenshots of v9.0):
 - LIVE PRICE BUG: before the market opens PSX rolls LDCP to yesterday's close but leaves yesterday's
@@ -93,6 +102,7 @@ import os
 import re
 import json
 import time
+import random
 import threading
 import requests
 from io import StringIO
@@ -103,7 +113,7 @@ from typing import Optional, Tuple, Dict, Any, List, Union
 # ============================================================
 
 st.set_page_config(
-    page_title="PSX Quant Engine v9.0.1",
+    page_title="PSX Quant Engine v9.0.2",
     page_icon="📈",
     layout="wide"
 )
@@ -205,7 +215,7 @@ def _psx_state() -> Dict[str, Any]:
     return {
         "session": None, "token": None, "token_ts": 0.0, "token_fail_ts": 0.0,
         "token_err": None, "last_req": 0.0, "lock": threading.RLock(),
-        "fail_streak": 0, "breaker_until": 0.0,
+        "fail_streak": 0, "breaker_until": 0.0, "last_err": None,
         "providers": {
             "psx_official": {"available": False, "last_success": None, "error": None,
                              "diagnostic": None, "coverage": 0, "kse100": False,
@@ -370,8 +380,36 @@ def _get_psx_session() -> requests.Session:
                 "Sec-Fetch-Site": "none",
                 "Sec-Fetch-User": "?1",
             })
+            try:
+                from requests.adapters import HTTPAdapter
+                from urllib3.util.retry import Retry
+                _retry = Retry(total=1, connect=1, read=1, backoff_factor=0.4,
+                               allowed_methods=frozenset(["GET", "POST", "HEAD"]),
+                               status_forcelist=(502, 503, 504), raise_on_status=False)
+                _ad = HTTPAdapter(max_retries=_retry, pool_connections=2, pool_maxsize=4)
+                s.mount("https://", _ad); s.mount("http://", _ad)
+            except Exception:
+                pass
+            s.headers["Connection"] = "close"      # no pooled keep-alive sockets that PSX may have dropped
+            _proxy = os.environ.get("PSX_PROXY")
+            if not _proxy:
+                try: _proxy = st.secrets.get("PSX_PROXY")
+                except Exception: _proxy = None
+            if _proxy:
+                s.proxies.update({"http": _proxy, "https": _proxy})
             stt["session"] = s
         return stt["session"]
+
+def _reset_psx_session() -> None:
+    """Drop the shared HTTP session (and with it any half-dead connection); rebuilt on next use."""
+    stt = _psx_state()
+    with stt["lock"]:
+        try:
+            if stt["session"] is not None:
+                stt["session"].close()
+        except Exception:
+            pass
+        stt["session"] = None
 
 def get_psx_token(force: bool = False) -> Optional[str]:
     """Fetch/cached PSX request token. Fails open (returns None, records the reason)."""
@@ -419,7 +457,7 @@ def _psx_request(method: str, url: str, kind: str = "html_xhr", data: Optional[d
                  use_breaker: bool = True) -> Optional[requests.Response]:
     """Rate-limited PSX request with X-Req-Id token, one token-refresh retry on 403
     (only if a token was actually sent), `retries` retries on network errors / 5xx, and a
-    circuit breaker: after 6 consecutive failures PSX data calls are skipped for 120 s so
+    circuit breaker: after 4 consecutive failures PSX data calls are skipped for 300 s so
     scans fall back to yfinance quickly instead of hammering a failing endpoint."""
     stt = _psx_state()
     if use_breaker and kind != "page" and time.time() < stt["breaker_until"]:
@@ -427,6 +465,7 @@ def _psx_request(method: str, url: str, kind: str = "html_xhr", data: Optional[d
     resp = None
     attempt = 0
     refreshed = False
+    retries = max(retries, 1)            # v9.0.2: at least one retry on a fresh session
     while attempt <= retries:
         headers = dict(_psx_request_headers(kind))
         sent_token = False
@@ -443,8 +482,14 @@ def _psx_request(method: str, url: str, kind: str = "html_xhr", data: Optional[d
         try:
             resp = _get_psx_session().request(method, url, data=data, headers=headers,
                                               timeout=timeout)
-        except Exception:
+        except Exception as _e:
             resp = None
+            with stt["lock"]:
+                stt["last_err"] = f"{type(_e).__name__}: {str(_e)[:140]}"
+            _reset_psx_session()                       # new TCP/TLS next time
+            if kind != "page" and not refreshed:
+                refreshed = True
+                get_psx_token(force=True)              # once per call: re-seed cookies + token
         if resp is not None:
             if resp.status_code == 403 and kind != "page" and sent_token and not refreshed:
                 refreshed = True
@@ -454,14 +499,14 @@ def _psx_request(method: str, url: str, kind: str = "html_xhr", data: Optional[d
                 break
         attempt += 1
         if attempt <= retries:
-            time.sleep(1.5)
+            time.sleep(1.0 + random.random())
     if kind != "page":
         failed = resp is None or resp.status_code in (401, 403) or resp.status_code >= 500
         with stt["lock"]:
             if failed:
                 stt["fail_streak"] += 1
-                if stt["fail_streak"] >= 6:
-                    stt["breaker_until"] = time.time() + 120
+                if stt["fail_streak"] >= 4:
+                    stt["breaker_until"] = time.time() + 300
                     stt["fail_streak"] = 0
             else:
                 stt["fail_streak"] = 0
@@ -494,6 +539,16 @@ def diagnostic_psx_probe() -> str:
     L.append(f"**Timestamp:** {pkt_now().strftime('%Y-%m-%d %H:%M:%S PKT')}")
     L.append(f"**Base:** `{PSX_BASE}`")
     L.append("")
+    # --- 0. where is this server?
+    L.append("### 0) Is server ka outbound IP / country")
+    server_country = None; server_org = None
+    try:
+        _ri = requests.get("https://ipinfo.io/json", timeout=6, headers={"User-Agent": PSX_USER_AGENT})
+        _j = _ri.json(); server_country = _j.get("country"); server_org = _j.get("org")
+        L.append(f"- IP `{_j.get('ip')}` · country `{server_country}` · region `{_j.get('region')}` · org `{server_org}`")
+    except Exception as e:
+        L.append(f"- (IP lookup failed: `{type(e).__name__}`)")
+    L.append("")
     # --- 1. homepage + token
     L.append("### 1) Homepage + request token")
     tok = None
@@ -522,7 +577,9 @@ def diagnostic_psx_probe() -> str:
 
     def _describe(resp, show_cols=False):
         if resp is None:
-            L.append("- ❌ No response (timeout / DNS / connection refused)")
+            _le = _psx_state().get("last_err")
+            L.append("- ❌ No response (timeout / DNS / connection refused)"
+                     + (f" · last error: `{_le}`" if _le else ""))
             return
         L.append(f"- HTTP `{resp.status_code}` · `{len(resp.content)}` bytes · "
                  f"type `{resp.headers.get('Content-Type', 'n/a')}`")
@@ -574,6 +631,26 @@ def diagnostic_psx_probe() -> str:
     except Exception as e:
         L.append(f"- ❌ Exception: `{type(e).__name__}: {str(e)[:160]}`")
     L.append("")
+    # --- 3b/3c. fresh connection + static control
+    L.append("### 3b) Fresh connection (no shared session, `Connection: close`) — trading board")
+    r_fresh = None
+    try:
+        _hdr = {"User-Agent": PSX_USER_AGENT, "Accept": "text/html,*/*;q=0.8", "Referer": PSX_BASE + "/",
+                "X-Requested-With": "XMLHttpRequest", "Connection": "close"}
+        if tok: _hdr[PSX_TOKEN_HEADER] = tok
+        r_fresh = requests.get(f"{PSX_BASE}/trading-board/REG/main", headers=_hdr, timeout=20)
+        _describe(r_fresh)
+    except Exception as e:
+        L.append(f"- ❌ `{type(e).__name__}: {str(e)[:160]}`")
+    L.append("")
+    L.append("### 3c) Control: static path `/robots.txt` on a fresh connection")
+    r_static = None
+    try:
+        r_static = requests.get(f"{PSX_BASE}/robots.txt", headers={"User-Agent": PSX_USER_AGENT, "Connection": "close"}, timeout=15)
+        L.append(f"- HTTP `{r_static.status_code}` · `{len(r_static.content)}` bytes (any HTTP answer = server reachable)")
+    except Exception as e:
+        L.append(f"- ❌ `{type(e).__name__}: {str(e)[:160]}`")
+    L.append("")
     # --- 4. historical
     L.append("### 4) Per-stock history `POST /historical` (symbol=OGDC)")
     try:
@@ -600,13 +677,24 @@ def diagnostic_psx_probe() -> str:
     L.append("### Verdict")
     ok_with = r_tb is not None and r_tb.status_code == 200
     ok_without = r_ctl is not None and r_ctl.status_code == 200
+    ok_fresh = r_fresh is not None and r_fresh.status_code == 200
     if ok_with and r_ctl is not None and r_ctl.status_code == 403:
         L.append("- ✅ **Token fix confirmed**: with token = 200, without token = 403.")
     elif ok_with and ok_without:
         L.append("- ℹ️ Works with and without token (PSX may have relaxed the token rule).")
-    elif tok and not ok_with:
-        L.append("- ⚠️ Token was extracted but the trading board still failed — "
-                 "see status above (path or IP-bound token issue).")
+    elif ok_fresh and not ok_with:
+        L.append("- ⚠️ **Fresh connection works but the shared session fails** → session/keep-alive problem. "
+                 "v9.0.2 resets the session automatically; press Refresh Data once and re-run this probe.")
+    elif tok and not ok_fresh:
+        where = f"{server_country} ({server_org})" if server_country else "unknown location"
+        if r_static is not None:
+            L.append("- ❌ Homepage and a static path answer, but the data endpoints drop the connection even on a "
+                     f"fresh connection. This server is in **{where}**. Most likely PSX blocks or rate-limits this "
+                     "server's IP for its data endpoints. Code cannot fix that: run the app on a PC in Pakistan "
+                     "(`streamlit run app.py`) or retry after a few hours in case it is a temporary rate-limit.")
+        else:
+            L.append(f"- ❌ Even simple fresh requests fail; server location **{where}**. PSX may be down or "
+                     "unreachable from here — retry later; the app keeps working on yfinance meanwhile.")
     elif not tok:
         L.append("- ❌ No token could be extracted from the homepage — PSX may have changed "
                  "how the token is embedded. Send me this report.")
@@ -1016,7 +1104,7 @@ def fetch_psx_official_ohlcv(ticker: str, period: str = "1y") -> Tuple[Optional[
         update_provider_status("psx_official", available=False, error=msg)
         return None, "EXCEPTION", msg
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)     # EOD history: 30 min cache = far fewer PSX requests
 def fetch_ohlcv(ticker: str, period: str = "1y") -> Tuple[Optional[pd.DataFrame], str, str, str]:
     """Order: PSX official (/historical) -> yfinance."""
     provider_attempts = []
@@ -2369,7 +2457,7 @@ st.sidebar.markdown(
     "<div style='font-family:monospace; color:#2563EB; font-size:22px; "
     "font-weight:bold; letter-spacing:1px;'>PSX QUANT ENGINE</div>"
     "<div style='color:#64748B; font-size:11px; margin-bottom:10px;'>"
-    "Quantitative Decision Support · v9.0.1</div>", unsafe_allow_html=True)
+    "Quantitative Decision Support · v9.0.2</div>", unsafe_allow_html=True)
 
 _prov_slot = st.sidebar.container()   # v8.9: filled at the END of the script, after all fetches
 
