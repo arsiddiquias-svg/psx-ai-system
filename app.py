@@ -1,7 +1,12 @@
 """
-PSX QUANT ENGINE - v9.0.2
+PSX QUANT ENGINE - v9.0.3
 ==========================
 PSX-focused quantitative decision-support terminal.
+
+CHANGELOG v9.0.3 (Recovery Planner "Switch" table was recommending penny stocks):
+- switch_candidates: penny stocks (< sidebar penny threshold) are excluded, a "Stop ATR" column is shown and
+  R:R is adjusted when the stop is tighter than 1 ATR (RR adj = RR x StopATR) because a tight stop inflates R:R;
+  only candidates with adjusted R:R >= 1.0 are listed; top 5 instead of 3.
 
 CHANGELOG v9.0.2 (PSX connection failures, diagnosed from the live probe of 16-Dec-2026):
 - Probe showed: homepage 200 + token OK, then EVERY later PSX request dropped (RemoteDisconnected / no
@@ -113,7 +118,7 @@ from typing import Optional, Tuple, Dict, Any, List, Union
 # ============================================================
 
 st.set_page_config(
-    page_title="PSX Quant Engine v9.0.2",
+    page_title="PSX Quant Engine v9.0.3",
     page_icon="📈",
     layout="wide"
 )
@@ -2100,22 +2105,25 @@ def categorize_top_picks(screener_df: pd.DataFrame,
 # RECOVERY PLANNER (v9.0) - facts and arithmetic for a losing holding, not advice
 # ============================================================
 
-def switch_candidates(df: Optional[pd.DataFrame], exclude: List[str], need_pct: float, n: int = 3) -> pd.DataFrame:
-    """Best-scoring bullish candidates from the latest scan + how many successful T1 trades
-    would be needed to climb back to break-even (pure arithmetic)."""
-    cols = ["Ticker", "Signal", "Score", "Entry", "Stop Loss", "Risk %", "Target 1", "T1 gain %",
-            "RR", "Wins to recover"]
+def switch_candidates(df: Optional[pd.DataFrame], exclude: List[str], need_pct: float, n: int = 5,
+                      min_price: float = PENNY_STOCK_THRESHOLD) -> pd.DataFrame:
+    """Best-scoring bullish, non-penny candidates from the latest scan + how many successful T1 trades
+    would be needed to climb back to break-even (pure arithmetic). R:R is adjusted down when the stop
+    is tighter than 1 ATR (a tight stop inflates R:R without making the trade better)."""
+    cols = ["Ticker", "Signal", "Score", "Entry", "Stop Loss", "Risk %", "Stop ATR", "Target 1",
+            "T1 gain %", "RR", "RR (adj)", "Wins to recover"]
     if df is None or df.empty or "Signal" not in df.columns:
         return pd.DataFrame(columns=cols)
     w = df[df["Signal"] != "ERROR"].copy()
-    w = w[w["Trend"].isin(["BULLISH", "STRONG BULLISH"])]
-    w["RR"] = pd.to_numeric(w["RR"], errors="coerce")
-    w = w[(w["RR"] >= 1.0) & ~w["Ticker"].isin(exclude)]
+    w = w[w["Trend"].isin(["BULLISH", "STRONG BULLISH"]) & ~w["Ticker"].isin(exclude)]
+    for c in ["Entry", "Target 1", "Stop Loss", "Score", "RR", "Stop ATR", "Risk %"]:
+        w[c] = pd.to_numeric(w[c], errors="coerce") if c in w.columns else np.nan
+    w = w.dropna(subset=["Entry", "Target 1"])
+    w = w[w["Entry"] >= min_price]                                   # no penny stocks
+    w["RR (adj)"] = (w["RR"] * w["Stop ATR"].clip(upper=1.0).fillna(1.0)).round(2)
+    w = w[w["RR (adj)"] >= 1.0]
     if w.empty:
         return pd.DataFrame(columns=cols)
-    for c in ["Entry", "Target 1", "Stop Loss", "Score"]:
-        w[c] = pd.to_numeric(w[c], errors="coerce")
-    w = w.dropna(subset=["Entry", "Target 1"])
     w["T1 gain %"] = ((w["Target 1"] / w["Entry"] - 1) * 100).round(1)
     def _wins(g):
         if g is None or pd.isna(g) or g <= 0 or need_pct is None or need_pct <= 0:
@@ -2457,7 +2465,7 @@ st.sidebar.markdown(
     "<div style='font-family:monospace; color:#2563EB; font-size:22px; "
     "font-weight:bold; letter-spacing:1px;'>PSX QUANT ENGINE</div>"
     "<div style='color:#64748B; font-size:11px; margin-bottom:10px;'>"
-    "Quantitative Decision Support · v9.0.2</div>", unsafe_allow_html=True)
+    "Quantitative Decision Support · v9.0.3</div>", unsafe_allow_html=True)
 
 _prov_slot = st.sidebar.container()   # v8.9: filled at the END of the script, after all fetches
 
@@ -3123,11 +3131,13 @@ def _render_recovery(plan: Dict, h: Dict, res: Dict, src_df):
         st.caption("Bearish trend mein average-down se risk barhta hai; checklist ke zyada points ✅ hone tak sirf hisaab dekho.")
 
     st.markdown("**6) Switch ka hisaab (latest scan ke bullish candidates)**")
-    sw = switch_candidates(src_df, [t], plan["need_pct"])
+    sw = switch_candidates(src_df, [t], plan["need_pct"], min_price=penny_threshold)
     if sw.empty:
         st.caption("Pehle Screener ya Top Picks chalao — phir yahan candidates aur 'recover karne ke liye kitne successful trades' dikhenge.")
     else:
         st.dataframe(_arrow_safe(sw), hide_index=True, use_container_width=True)
+        st.caption("Penny stocks (sidebar threshold se sasti) hata di gayi hain. 'RR (adj)' = R:R jab stop 1 ATR se tight ho "
+                   "(tight stop R:R phula deta hai). Sirf scan ki list hai, kharidne ki sifarish nahi.")
         st.caption(f"'Wins to recover' = {plan['value']:,.0f} PKR ko {plan['invested']:,.0f} tak wapas lane ke liye "
                    f"candidate ke Target 1 jitne kitne kamyab trades chahiye (har trade apne stop/risk ke saath). "
                    f"Loss realize hota hai aur candidate ke bhi fail hone ka imkaan hai — yeh sirf arithmetic hai.")
