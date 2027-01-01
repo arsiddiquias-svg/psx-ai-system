@@ -1,7 +1,23 @@
 """
-PSX QUANT ENGINE - v9.0.3
+PSX QUANT ENGINE - v9.3
 ==========================
 PSX-focused quantitative decision-support terminal.
+
+CHANGELOG v9.3 (circuit/lock awareness, real liquidity, R:R sanity, multi-stage projection, PSX links):
+- CIRCUIT DETECTION (analyze_stock -> circuit_state): day move vs PSX +/-10% limit. >= +9.5% (or >= +7.5% on a flat
+  candle) = UPPER LOCK; <= -9.5% (or <= -7.5% flat) = LOWER LOCK; <= -7% or a blow-off reversal = SHOCK DOWN.
+  BUY/STRONG BUY/WAIT are overridden to WAIT (UPPER LOCK - QUEUE RISK) / WAIT (LOWER LOCK / SHOCK); score capped at 49;
+  REDUCE/AVOID are never softened. Live board price (session open) is used when it is valid.
+- CIRCUIT-ADJUSTED STOP NOTE: next-day lower/upper lock prices are shown; on lock-prone stocks a clear warning says the
+  stop will NOT execute if the stock locks again (loss ~10%, not the stop %).
+- LIQUIDITY: 20-day PKR turnover (avg + median). THIN / ILLIQUID if turnover < PKR 1M or avg volume < 15,000 ->
+  Cap Size = "THIN / ILLIQUID", confidence penalty, Screener checkbox "Hide illiquid stocks" (default ON), excluded
+  from Top Picks and Recovery-Planner switch candidates.
+- R:R SANITY: rr1 > 6, stop < 0.8 ATR or target > +50% away => "Unrealistic R:R (Tight Stop / Volatile)". Excluded from
+  Top Picks / switch candidates, no confidence bonus, RR @Dip capped at 6 in tables.
+- PROJECTION: multi-stage Technical Path (dip/retest -> target -> extension; dead-cat bounce -> support -> low) with a
+  +/-1 sigma volatility band replaces the straight line. Hidden on lock days.
+- LINKS: PSX company profile, PSX announcements and Google news buttons on the Dashboard.
 
 CHANGELOG v9.0.3 (Recovery Planner "Switch" table was recommending penny stocks):
 - switch_candidates: penny stocks (< sidebar penny threshold) are excluded, a "Stop ATR" column is shown and
@@ -110,6 +126,7 @@ import time
 import random
 import threading
 import requests
+from urllib.parse import quote_plus
 from io import StringIO
 from typing import Optional, Tuple, Dict, Any, List, Union
 
@@ -118,7 +135,7 @@ from typing import Optional, Tuple, Dict, Any, List, Union
 # ============================================================
 
 st.set_page_config(
-    page_title="PSX Quant Engine v9.0.3",
+    page_title="PSX Quant Engine v9.3",
     page_icon="📈",
     layout="wide"
 )
@@ -167,6 +184,15 @@ STOP_MIN_ATR = 1.0     # stop is never tighter than 1.0 ATR below entry (market 
 STOP_MAX_ATR = 2.5     # ... and never further than 2.5 ATR
 STOP_MAX_PCT = 0.10    # HARD ceiling: never more than 10% below entry (PSX daily limit is ~10%)
 DEFAULT_STOP_PCT = 0.05  # default user cap (sidebar slider overrides)
+# ---- v9.3: circuit / liquidity / sanity thresholds ----
+CIRCUIT_LIMIT = 0.10        # PSX daily price limit (+/-10%)
+CIRCUIT_LOCK_PCT = 9.5      # |move| >= 9.5% = at the limit (allows for tick rounding)
+CIRCUIT_FLAT_PCT = 7.5      # flat candle (O~H~L~C) and |move| >= 7.5% = lock day
+CIRCUIT_SHOCK_PCT = 7.0     # -7% or worse (not locked) = shock-down day
+THIN_TURNOVER_PKR = 1_000_000   # 20-day avg (or median) traded value below this = THIN
+THIN_AVG_VOLUME = 15_000        # 20-day avg volume (shares) below this = THIN
+UNREAL_RR = 6.0             # R:R above this is not a realistic plan
+UNREAL_STOP_ATR = 0.8       # stop closer than this many ATR = R:R is an artefact of a tight stop
 DAY_TRADE_MIN_RR = 1.0
 PENNY_STOCK_THRESHOLD = 50
 MIN_HISTORY_DAYS = 60
@@ -180,12 +206,12 @@ KSE100_PLAUSIBLE_MAX = 1000000
 KSE100_CANDIDATES = ["^KSE100", "KSE100.KA"]
 
 SCREENER_COLUMNS = ["Ticker", "Price", "Price Src", "Change %", "Trend", "Score",
-                    "Signal", "Gate", "Confidence", "Status", "Penny", "RR", "RR Flag",
+                    "Signal", "Circuit", "Gate", "Confidence", "Status", "Penny", "RR", "RR Flag",
                     "Entry", "Stop Loss", "Risk %", "Stop ATR", "Target 1",
                     "Buy on Dip", "RR @Dip", "Buy on Breakout",
-                    "Cap Size", "Source", "Why", "Avg Volume",
+                    "Cap Size", "Liquidity", "Turnover M", "Source", "Why", "Avg Volume",
                     "RVOL", "Pullback", "Pullback Checks", "RSI", "Momentum", "Resistance", "Dist %", "52W",
-                    "EMA20", "Above EMA20 %", "_ticker_raw"]
+                    "EMA20", "Above EMA20 %", "_ticker_raw", "_rr_unreal", "_circuit", "_thin"]
 
 # ============================================================
 # PSX UNIVERSE (Fallback only)
@@ -309,7 +335,12 @@ def calculate_confidence(result: Dict, freshness_status: str) -> Dict[str, Any]:
     if trend in ("BULLISH", "STRONG BULLISH"): score += 2
     elif trend in ("BEARISH", "STRONG BEARISH"):
         score -= 3; reasons.append(f"Bearish trend ({trend})")
-    rr1 = result.get("risk", {}).get("rr1")
+    _rk0 = result.get("risk", {})
+    if _rk0.get("rr_unreal"):
+        score -= 1; reasons.append("R:R unrealistic (tight stop / volatile) — us par bharosa mat karo")
+        rr1 = None
+    else:
+        rr1 = _rk0.get("rr1")
     if rr1 is not None:
         if rr1 >= 2.0: score += 2
         elif rr1 >= MIN_RR: score += 1
@@ -323,6 +354,11 @@ def calculate_confidence(result: Dict, freshness_status: str) -> Dict[str, Any]:
         score -= 1; reasons.append("Signal REDUCE")
     elif signal == "AVOID":
         score -= 2; reasons.append("Signal AVOID")
+    _cs0 = (result.get("circuit") or {}).get("state", "NORMAL")
+    if _cs0 != "NORMAL":
+        score -= 3; reasons.append(f"Circuit day: {_cs0} — signal bharose ke laayak nahi")
+    if result.get("thin"):
+        score -= 2; reasons.append("THIN / ILLIQUID — slippage aur exit risk zyada")
     regime = result.get("market", {}).get("regime", "")
     if regime == "BULLISH": score += 1
     elif regime == "BEARISH":
@@ -1506,6 +1542,131 @@ def momentum_engine(d):
     return {"label": label, "score": score, "signals": signals,
             "overbought": last["RSI14"] > 70, "oversold": last["RSI14"] < 30}
 
+def circuit_state(d, live_price=None) -> Dict[str, Any]:
+    """Day move vs PSX +/-10% limit. Uses the live board price when it is valid (session open),
+    otherwise the last bar. Lagging moving averages cannot see a lock day - this can."""
+    out = {"state": "NORMAL", "chg_pct": 0.0, "flat": False, "basis": "bar", "lock_days_20": 0}
+    try:
+        if d is None or len(d) < 3:
+            return out
+        close = d["Close"].astype(float)
+        last = d.iloc[-1]
+        ref = float(last["Close"]); prev = float(close.iloc[-2])
+        if ref <= 0 or prev <= 0:
+            return out
+        hi, lo, op = float(last["High"]), float(last["Low"]), float(last["Open"])
+        try:
+            out["lock_days_20"] = int((close.pct_change().tail(20).abs() * 100 >= CIRCUIT_LOCK_PCT).sum())
+        except Exception:
+            pass
+        if live_price is not None and live_price > 0:
+            chg = (float(live_price) / ref - 1) * 100       # today's move vs the last close
+            flat = False; out["basis"] = "live"
+            reversal = False
+        else:
+            chg = (ref / prev - 1) * 100
+            flat = (hi - lo) / max(hi, 1e-9) <= 0.001        # High == Low == Close (tick rounding)
+            reversal = (hi / prev - 1) * 100 >= 5.0 and chg <= -4.0     # spiked up then sold off hard
+        out["chg_pct"] = round(chg, 2); out["flat"] = bool(flat)
+        if chg >= CIRCUIT_LOCK_PCT or (chg >= CIRCUIT_FLAT_PCT and flat):
+            out["state"] = "UPPER LOCK"
+        elif chg <= -CIRCUIT_LOCK_PCT or (chg <= -CIRCUIT_FLAT_PCT and flat):
+            out["state"] = "LOWER LOCK"
+        elif chg <= -CIRCUIT_SHOCK_PCT or reversal:
+            out["state"] = "SHOCK DOWN"
+    except Exception:
+        return {"state": "NORMAL", "chg_pct": 0.0, "flat": False, "basis": "bar", "lock_days_20": 0}
+    return out
+
+def liquidity_profile(d) -> Dict[str, Any]:
+    """20-day traded value in PKR. A price-based 'cap size' says nothing about whether you can exit."""
+    try:
+        tv = (d["Close"].astype(float) * d["Volume"].astype(float)).tail(20)
+        avg_t = float(tv.mean()); med_t = float(tv.median())
+        avg_v = float(d["Volume"].astype(float).tail(20).mean())
+    except Exception:
+        return {"turnover_avg": None, "turnover_med": None, "avg_volume": None, "thin": False}
+    thin = bool(avg_t < THIN_TURNOVER_PKR or med_t < THIN_TURNOVER_PKR or avg_v < THIN_AVG_VOLUME)
+    return {"turnover_avg": avg_t, "turnover_med": med_t, "avg_volume": avg_v, "thin": thin}
+
+def apply_circuit_override(sig: Dict[str, Any], circuit: Dict[str, Any]) -> Dict[str, Any]:
+    sig = dict(sig)
+    state = circuit.get("state", "NORMAL")
+    sig["circuit"] = state
+    sig["signal_detail"] = sig["signal"]
+    if state == "NORMAL":
+        return sig
+    chg = circuit.get("chg_pct", 0.0)
+    sig["signal_raw"] = sig["signal"]; sig["score_raw"] = sig["score"]
+    if state == "UPPER LOCK":
+        label = "WAIT (UPPER LOCK - QUEUE RISK)"
+        msg = (f"🔒 UPPER LOCK ({chg:+.1f}%): khareedar queue mein phanste hain, fill practically mumkin nahi — "
+               f"chase mat karo. Kal gap-down ya pullback dono mumkin hain. Signal WAIT pe roka gaya.")
+    else:
+        label = "WAIT (LOWER LOCK / SHOCK)"
+        msg = (f"🔒 {state} ({chg:+.1f}%): moving averages late hain, isliye purana BUY/trend label abhi bharose ke "
+               f"laayak nahi. Kal dobara lock laga to stop execute nahi hoga — nuqsan ~{CIRCUIT_LIMIT*100:.0f}% tak "
+               f"(lagataar lock mein us se bhi zyada). Signal WAIT pe roka gaya.")
+    if sig["signal"] in ("BUY", "STRONG BUY", "WAIT"):
+        sig["signal"] = "WAIT"; sig["signal_detail"] = label
+        sig["score"] = round(min(float(sig["score"]), 49.0), 1)
+        sig["setup_quality"] = "LOCK DAY — NO SETUP" if "LOCK" in state else "SHOCK DAY — NO SETUP"
+    else:   # REDUCE / AVOID: never soften a negative view
+        sig["signal_detail"] = f"{sig['signal']} · {state}"
+    sig["gate"] = "circuit"
+    sig["reasons"] = [msg] + list(sig.get("reasons", []))
+    return sig
+
+def build_projection_path(result: Dict[str, Any], horizon: int = 11) -> Optional[Dict[str, Any]]:
+    """Multi-stage technical path + +/-1 sigma volatility band (an estimate, not a forecast).
+    Bullish: (dip/retest) -> target -> extension.  Bearish: dead-cat bounce -> support -> low."""
+    d = result["df"]; proj = result.get("projection", {}); sr = result["sr"]
+    direction = proj.get("direction")
+    if direction not in ("UP", "DOWN") or proj.get("zone_low") is None or proj.get("zone_high") is None:
+        return None
+    if (result.get("circuit") or {}).get("state", "NORMAL") != "NORMAL":
+        return None                      # lock / shock day: a path would be fiction
+    last = d.iloc[-1]; price = float(last["Close"])
+    atr = float(last["ATR14"]) if not pd.isna(last["ATR14"]) else price * 0.02
+    atr = max(atr, price * 0.004)
+    ema20 = float(last["EMA20"]) if not pd.isna(last["EMA20"]) else None
+    zl, zh = float(proj["zone_low"]), float(proj["zone_high"])
+    wp = [(0, price, "Abhi")]
+    if direction == "UP":
+        cands = [v for v in (ema20, float(sr["primary_support"])) if v is not None
+                 and v < price - 0.3 * atr and (price - v) <= min(2.5 * atr, 0.08 * price)]
+        dip = max(cands) if cands else None
+        t1 = zl if zl > price else price + atr
+        if dip is not None:
+            wp.append((3, dip, f"Dip/retest {dip:.2f}")); wp.append((7, t1, f"Target {t1:.2f}"))
+        else:
+            wp.append((5, t1, f"Target {t1:.2f}"))
+        if zh - t1 >= 0.3 * atr:
+            wp.append((horizon, zh, f"Extension {zh:.2f}"))
+    else:
+        above = [v for v in (ema20, float(sr["primary_resistance"])) if v is not None and v > price]
+        bounce = min(above) if above else price + 0.8 * atr
+        bounce = min(max(bounce, price + 0.5 * atr), price + min(1.5 * atr, 0.08 * price))
+        s1 = zh if zh < price else price - atr
+        wp.append((3, bounce, f"Bounce/retest {bounce:.2f}")); wp.append((7, s1, f"Support {s1:.2f}"))
+        if s1 - zl >= 0.3 * atr:
+            wp.append((horizon, zl, f"Low {zl:.2f}"))
+    bd = pd.bdate_range(start=d.index[-1], periods=horizon + 1)
+    days = [w[0] for w in wp]; prices = [w[1] for w in wp]
+    t = np.arange(0, horizon + 1)
+    center = np.interp(t, days, prices)
+    try:
+        sigma = float(d["Close"].astype(float).pct_change().tail(60).std()) * price
+    except Exception:
+        sigma = atr * 0.8
+    if not np.isfinite(sigma) or sigma <= 0:
+        sigma = atr * 0.8
+    half = sigma * np.sqrt(t)
+    upper = np.clip(center + half, price * 0.5, price * 1.6); lower = np.clip(center - half, price * 0.5, price * 1.6)
+    bdl = list(bd)
+    return {"x": [bdl[min(w[0], horizon)] for w in wp], "y": prices, "labels": [w[2] for w in wp],
+            "cx": bdl, "upper": upper, "lower": lower, "sigma": sigma, "direction": direction}
+
 def projection_engine(d, trend, sr, momentum):
     last = d.iloc[-1]; price = last["Close"]
     atr_val = last["ATR14"] if not pd.isna(last["ATR14"]) else 0
@@ -1598,7 +1759,7 @@ def _zone_rr(d, sr, zone_mid, target, atr_val, max_pct):
         return None
     return (target - zone_mid) / (zone_mid - stop_z)
 
-def risk_engine(d, sr, breakout_status="", max_stop_pct=DEFAULT_STOP_PCT, trend=None):
+def risk_engine(d, sr, breakout_status="", max_stop_pct=DEFAULT_STOP_PCT, trend=None, circuit=None):
     last = d.iloc[-1]; price = last["Close"]
     atr_val = last["ATR14"] if not pd.isna(last["ATR14"]) else 0
     if price is None or price <= 0:
@@ -1662,6 +1823,27 @@ def risk_engine(d, sr, breakout_status="", max_stop_pct=DEFAULT_STOP_PCT, trend=
             t_b = max(sr["secondary_resistance"], mid_b + 2.5 * atr_val)
             rr_brk = _zone_rr(d, sr, mid_b, t_b, atr_val, max_stop_pct)
     stop_atr = risk_per_share / atr_val if atr_val > 0 else None
+    # ---- v9.3: sanity + circuit-adjusted stop note ----
+    t1_gain = (target1 / price - 1) if price > 0 else 0
+    rr_unreal = bool((rr1 is not None and rr1 > UNREAL_RR) or (stop_atr is not None and stop_atr < UNREAL_STOP_ATR)
+                     or t1_gain > 0.5)
+    unreal_why = []
+    if rr1 is not None and rr1 > UNREAL_RR: unreal_why.append(f"R:R {rr1:.1f} > {UNREAL_RR:g}")
+    if stop_atr is not None and stop_atr < UNREAL_STOP_ATR: unreal_why.append(f"stop sirf {stop_atr:.1f} ATR door")
+    if t1_gain > 0.5: unreal_why.append(f"T1 {t1_gain*100:.0f}% door")
+    lock_down = price * (1 - CIRCUIT_LIMIT); lock_up = price * (1 + CIRCUIT_LIMIT)
+    try:
+        lock_days_20 = int((d["Close"].astype(float).pct_change().tail(20).abs() * 100 >= CIRCUIT_LOCK_PCT).sum())
+    except Exception:
+        lock_days_20 = 0
+    atr_pct = atr_val / price if price > 0 else 0
+    _cs = (circuit or {}).get("state", "NORMAL")
+    gap_risk = bool(_cs != "NORMAL" or lock_days_20 >= 1 or atr_pct >= 0.06)
+    gap_note = ""
+    if gap_risk:
+        gap_note = (f"Gap-down risk: kal lower lock {lock_down:.2f} tak ja sakta hai; stop {stop_loss:.2f} us se upar hai — "
+                    f"lock lagne par stop execute nahi hoga, nuqsan ~{CIRCUIT_LIMIT*100:.0f}% tak "
+                    f"(lagataar lock mein us se bhi zyada).")
     return {"entry": price, "stop_loss": stop_loss, "risk_per_share": risk_per_share,
             "target1": target1, "target2": target2, "rr1": rr1, "rr2": rr2,
             "conditional_entry": conditional_entry,
@@ -1671,7 +1853,12 @@ def risk_engine(d, sr, breakout_status="", max_stop_pct=DEFAULT_STOP_PCT, trend=
             "stop_noise": bool(stop_atr is not None and stop_atr < 1.0),
             "max_stop_pct": float(max_stop_pct),
             "dip_low": dip_low, "dip_high": dip_high, "dip_note": dip_note, "rr_dip": rr_dip,
-            "brk_low": brk_low, "brk_high": brk_high, "rr_brk": rr_brk}
+            "brk_low": brk_low, "brk_high": brk_high, "rr_brk": rr_brk,
+            "rr_unreal": rr_unreal, "unreal_why": unreal_why,
+            "rr_dip_unreal": bool(rr_dip is not None and rr_dip > UNREAL_RR),
+            "rr_brk_unreal": bool(rr_brk is not None and rr_brk > UNREAL_RR),
+            "lock_down": lock_down, "lock_up": lock_up, "lock_days_20": lock_days_20,
+            "gap_risk": gap_risk, "gap_note": gap_note}
 
 # ============================================================
 # SCORING & SIGNAL
@@ -1844,7 +2031,8 @@ def liquid_basket_trend():
 # CLASSIFY / ANALYZE / SCREENER
 # ============================================================
 
-def classify_stock(price: float, avg_volume: float) -> str:
+def classify_stock(price: float, avg_volume: float, thin: bool = False) -> str:
+    if thin: return "THIN / ILLIQUID"
     if price > 200 and avg_volume > 100000: return "LARGE-LIKE (proxy)"
     elif price > 50 and avg_volume > 20000: return "MID-LIKE (proxy)"
     elif price > 20 and avg_volume > 5000: return "SMALL-LIKE (proxy)"
@@ -1864,18 +2052,27 @@ def analyze_stock(ticker: str, period: str = "1y",
     d = build_indicators(df)
     if market is None:
         market = market_snapshot()
+    _lc = float(d["Close"].iloc[-1])
+    live = get_live_psx_price(ticker, yf_reference_price=_lc)
+    _live_ok = live is not None and abs(live["price"] - _lc) > max(0.015, 0.0005 * _lc)
+    circuit = circuit_state(d, live["price"] if _live_ok else None)
+    liq = liquidity_profile(d)
     trend, trend_reasons, trend_score = trend_engine(d)
     sr = support_resistance(d)
     breakout = breakout_engine(d, sr)
     pullback = pullback_engine(d, trend, sr)
     momentum = momentum_engine(d)
-    risk = risk_engine(d, sr, breakout["status"], max_stop_pct=max_stop_pct, trend=trend)
+    risk = risk_engine(d, sr, breakout["status"], max_stop_pct=max_stop_pct, trend=trend, circuit=circuit)
     penny = detect_penny_setup(d, sr, threshold=penny_threshold, rvol_threshold=rvol_threshold)
     projection = projection_engine(d, trend, sr, momentum)
     signal = signal_engine(d, trend, trend_score, momentum, breakout, pullback, sr, risk, market)
+    signal = apply_circuit_override(signal, circuit)
+    if liq["thin"]:
+        signal["reasons"] = list(signal["reasons"]) + [
+            f"⚠️ THIN / ILLIQUID: 20-din turnover ~PKR {(liq['turnover_avg'] or 0)/1e6:.2f}M — slippage aur exit risk zyada"]
     last = d.iloc[-1]
     avg_volume = last["VOL_SMA20"] if not pd.isna(last["VOL_SMA20"]) else last["Volume"]
-    cap_size = classify_stock(last["Close"], avg_volume)
+    cap_size = classify_stock(last["Close"], avg_volume, thin=liq["thin"])
     result = {
         "ticker": normalize_ticker(ticker), "ticker_display": normalize_ticker_display(ticker),
         "df": d, "last": last,
@@ -1886,10 +2083,11 @@ def analyze_stock(ticker: str, period: str = "1y",
         "data_date": d.index[-1],
         "has_sma200": not pd.isna(last.get("SMA200", np.nan)),
         "cap_size": cap_size, "data_source": source, "avg_volume": avg_volume,
+        "circuit": circuit, "liquidity": liq, "thin": liq["thin"],
         "reconciliation": reconcile_psx_vs_yf(ticker, df),
     }
     last_close = float(last["Close"])
-    live = get_live_psx_price(ticker, yf_reference_price=last_close)
+    # (live price was fetched above, before circuit detection)
     # only call it "live" when it genuinely differs from the last close (no false freshness)
     if live is not None and abs(live["price"] - last_close) > max(0.015, 0.0005 * last_close):
         result["display_price"] = live["price"]
@@ -1902,6 +2100,14 @@ def analyze_stock(ticker: str, period: str = "1y",
     fresh_status, _, _ = get_freshness_status(result["data_date"])
     result["confidence"] = calculate_confidence(result, fresh_status)
     return result, "SUCCESS", None, source
+
+def _circuit_label(state: str) -> str:
+    return {"UPPER LOCK": "🔒 UPPER LOCK", "LOWER LOCK": "🔒 LOWER LOCK", "SHOCK DOWN": "⚠️ SHOCK DOWN"}.get(state, "")
+
+def _flag_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if col in df.columns:
+        return df[col].fillna(False).astype(bool)
+    return pd.Series(False, index=df.index)
 
 def _fmt_zone(lo, hi) -> Optional[str]:
     if lo is None or hi is None:
@@ -1960,7 +2166,7 @@ def run_screener(universe: List[str], period: str = "1y",
             why_text = " + ".join(why_parts[:4]) if why_parts else "No clear setup"
             avg_volume = result["avg_volume"] if not pd.isna(result["avg_volume"]) else 0
             gate = result["signal"].get("gate", "none")
-            gate_label = {"trend": "trend-gate", "rr": "R:R-gate", "none": "-"}.get(gate, "-")
+            gate_label = {"trend": "trend-gate", "rr": "R:R-gate", "circuit": "🔒 circuit-gate", "none": "-"}.get(gate, "-")
             rr_val = result["risk"]["rr1"]
             rr_badge = ""
             if rr_val is not None:
@@ -1968,7 +2174,9 @@ def run_screener(universe: List[str], period: str = "1y",
                     rr_badge = "⚠️ Low R:R"
                 elif rr_val < MIN_RR:
                     rr_badge = "low-mid R:R"
-            if result["risk"].get("stop_noise"):
+            if result["risk"].get("rr_unreal"):
+                rr_badge = "⚠️ Unrealistic R:R (Tight Stop / Volatile)"
+            elif result["risk"].get("stop_noise"):
                 rr_badge = (rr_badge + " · " if rr_badge else "") + "🔔 tight stop"
             if result["trend"] in ("BEARISH", "STRONG BEARISH"):
                 rr_badge = "🚫 bearish: long plan N/A"
@@ -2000,9 +2208,15 @@ def run_screener(universe: List[str], period: str = "1y",
                 "Risk %": result["risk"].get("risk_pct"),
                 "Stop ATR": round(_rk["stop_atr"], 1) if _rk.get("stop_atr") is not None else None,
                 "Buy on Dip": _fmt_zone(_rk.get("dip_low"), _rk.get("dip_high")),
-                "RR @Dip": round(_rk["rr_dip"], 2) if _rk.get("rr_dip") else None,
+                "RR @Dip": round(min(_rk["rr_dip"], UNREAL_RR), 2) if _rk.get("rr_dip") else None,
                 "Buy on Breakout": _fmt_zone(_rk.get("brk_low"), _rk.get("brk_high")),
                 "Pullback Checks": pb_checks,
+                "Circuit": _circuit_label(result.get("circuit", {}).get("state", "NORMAL")),
+                "Liquidity": "THIN" if result.get("thin") else "OK",
+                "Turnover M": round((result.get("liquidity", {}).get("turnover_avg") or 0) / 1e6, 2),
+                "_rr_unreal": bool(_rk.get("rr_unreal")),
+                "_circuit": result.get("circuit", {}).get("state", "NORMAL") if result.get("circuit", {}).get("state", "NORMAL") != "NORMAL" else "",
+                "_thin": bool(result.get("thin")),
                 "RSI": round(_rsi, 1) if _rsi is not None else None,
                 "EMA20": round(float(last["EMA20"]), 2) if not pd.isna(last["EMA20"]) else None,
                 "Above EMA20 %": round((float(last["Close"]) / float(last["EMA20"]) - 1) * 100, 1)
@@ -2058,10 +2272,18 @@ def categorize_top_picks(screener_df: pd.DataFrame,
                         rvol_threshold: float = 2.0) -> Dict[str, pd.DataFrame]:
     """Each ticker appears in ONE category only: Hold > Swing > Day (v9.0)."""
     empty = pd.DataFrame()
-    out = {"day": empty, "swing": empty, "hold": empty, "moved": []}
+    out = {"day": empty, "swing": empty, "hold": empty, "moved": [],
+           "excluded": {"thin": 0, "unreal_rr": 0, "circuit": 0}}
     if screener_df is None or screener_df.empty or "Signal" not in screener_df.columns:
         return out
     df = screener_df[screener_df["Signal"] != "ERROR"].copy()
+    if df.empty:
+        return out
+    _thin = _flag_series(df, "_thin"); _unr = _flag_series(df, "_rr_unreal")
+    _circ = df["_circuit"].fillna("").astype(str) != "" if "_circuit" in df.columns else pd.Series(False, index=df.index)
+    out["excluded"] = {"thin": int(_thin.sum()), "unreal_rr": int((_unr & ~_thin).sum()),
+                       "circuit": int((_circ & ~_thin & ~_unr).sum())}
+    df = df[~(_thin | _unr | _circ)].copy()
     if df.empty:
         return out
     for col in ["Status", "Score", "Trend", "RR"]:
@@ -2099,7 +2321,7 @@ def categorize_top_picks(screener_df: pd.DataFrame,
     if not day_df.empty:
         day_df["Hold Estimate"] = "1-2 sessions"
         day_df["Basis"] = "Momentum + breakout structure"
-    return {"day": day_df, "swing": swing_df, "hold": hold_df, "moved": moved}
+    return {"day": day_df, "swing": swing_df, "hold": hold_df, "moved": moved, "excluded": out["excluded"]}
 
 # ============================================================
 # RECOVERY PLANNER (v9.0) - facts and arithmetic for a losing holding, not advice
@@ -2116,6 +2338,8 @@ def switch_candidates(df: Optional[pd.DataFrame], exclude: List[str], need_pct: 
         return pd.DataFrame(columns=cols)
     w = df[df["Signal"] != "ERROR"].copy()
     w = w[w["Trend"].isin(["BULLISH", "STRONG BULLISH"]) & ~w["Ticker"].isin(exclude)]
+    _circ_w = w["_circuit"].fillna("").astype(str) != "" if "_circuit" in w.columns else pd.Series(False, index=w.index)
+    w = w[~(_flag_series(w, "_thin") | _flag_series(w, "_rr_unreal") | _circ_w)]   # v9.3: no thin / unrealistic / lock-day rows
     for c in ["Entry", "Target 1", "Stop Loss", "Score", "RR", "Stop ATR", "Risk %"]:
         w[c] = pd.to_numeric(w[c], errors="coerce") if c in w.columns else np.nan
     w = w.dropna(subset=["Entry", "Target 1"])
@@ -2244,22 +2468,17 @@ def build_chart(result, show_bb=False, show_sma200=False,
     is_bear = trend in ("BEARISH", "STRONG BEARISH")
     price_now = float(d["Close"].iloc[-1])
 
-    # ---- projection geometry first (so the y-range can include it) ----
-    proj_dir = proj.get("direction"); proj_x = proj_y = None; target_price = None; basis = ""
+    # ---- projection path first (so the y-range can include the cone) ----
+    proj_dir = proj.get("direction")
     try:
-        if (proj_dir in ("UP", "DOWN") and proj.get("zone_low") is not None
-                and proj.get("zone_high") is not None and len(d) >= 2):
-            future_dates = pd.bdate_range(start=d.index[-1], periods=11, freq="B")[1:]
-            target_price = float(proj["zone_high"]) if proj_dir == "UP" else float(proj["zone_low"])
-            fut = np.linspace(price_now, target_price, len(future_dates) + 1)[1:]
-            proj_x = [d.index[-1]] + list(future_dates); proj_y = [price_now] + list(fut)
-            basis = "Upside zone" if proj_dir == "UP" else "Downside zone"
+        path = build_projection_path(result)
     except Exception:
-        proj_x = proj_y = None
-
+        path = None
+    proj_x = path["x"] if path else None
     y_lo = float(d["Low"].min()); y_hi = float(d["High"].max())
-    if target_price is not None:
-        y_lo = min(y_lo, target_price); y_hi = max(y_hi, target_price)
+    if path:
+        y_lo = min(y_lo, max(float(np.nanmin(path["lower"])), price_now * 0.7))
+        y_hi = max(y_hi, min(float(np.nanmax(path["upper"])), price_now * 1.35))
     pad = (y_hi - y_lo) * 0.06 if y_hi > y_lo else price_now * 0.03
 
     num_rows = 2
@@ -2344,17 +2563,23 @@ def build_chart(result, show_bb=False, show_sma200=False,
             fig.add_hline(y=risk["target1"], line_dash="dot", line_color="#2563EB", line_width=1.6,
                           annotation_text=f"T1 {risk['target1']:.2f}", annotation_position="top left",
                           annotation_font_size=10, annotation_font_color="#1D4ED8", row=row, col=1)
-    if proj_x is not None:
+    if path:
         arrow_color = "#00B386" if proj_dir == "UP" else "#F23645"
-        fig.add_trace(go.Scatter(x=proj_x, y=proj_y, mode="lines", line=dict(color=arrow_color, width=2.2, dash="dash"),
-            name=f"Projection → {target_price:.2f}", opacity=0.85,
-            hovertemplate="Projection<br>%{x|%d-%b}<br>%{y:.2f}<extra></extra>"), row=row, col=1)
-        fig.add_trace(go.Scatter(x=[proj_x[-1]], y=[proj_y[-1]], mode="markers+text",
+        cone_rgba = "rgba(0,179,134,0.12)" if proj_dir == "UP" else "rgba(242,54,69,0.12)"
+        fig.add_trace(go.Scatter(x=path["cx"], y=path["upper"], mode="lines", line=dict(width=0),
+                                 showlegend=False, hoverinfo="skip"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=path["cx"], y=path["lower"], mode="lines", line=dict(width=0), fill="tonexty",
+                                 fillcolor=cone_rgba, name="±1σ volatility band (~68%)", hoverinfo="skip"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=path["x"], y=path["y"], mode="lines+markers+text",
+            line=dict(color=arrow_color, width=2.4, dash="dash"),
+            marker=dict(color=arrow_color, size=[0] + [8] * (len(path["x"]) - 1)),
+            text=[""] + list(path["labels"][1:]),
+            textposition="top center", textfont=dict(color=arrow_color, size=10),
+            name="Technical Path (est.)",
+            hovertemplate="%{text}<br>%{x|%d-%b}<extra>Technical path estimate, not a guarantee</extra>"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=[path["x"][-1]], y=[path["y"][-1]], mode="markers",
             marker=dict(color=arrow_color, size=11, symbol="triangle-right" if proj_dir == "UP" else "triangle-down"),
-            text=[f"{target_price:.2f}"], textposition="top center", textfont=dict(color=arrow_color, size=11),
-            showlegend=False,
-            hovertemplate=f"<b>Projected {target_price:.2f}</b> ({basis})<br><i>Technical estimate, not guaranteed</i><extra></extra>"),
-            row=row, col=1)
+            showlegend=False, hoverinfo="skip"), row=1, col=1)
     fig.update_yaxes(range=[y_lo - pad, y_hi + pad], row=1, col=1)
 
     row += 1
@@ -2399,6 +2624,22 @@ def build_chart(result, show_bb=False, show_sma200=False,
 # ============================================================
 # UI HELPERS
 # ============================================================
+
+def _render_stock_links(sym: str) -> None:
+    """One-click PSX portal checks (announcements, financials, news) before taking a trade."""
+    sym = str(sym).strip().upper().replace(".KA", "")
+    links = [("📄 PSX Company Profile", f"https://dps.psx.com.pk/company/{sym}"),
+             ("📢 PSX Announcements", f"https://dps.psx.com.pk/company/{sym}#announcements"),
+             ("🔎 Google News", f"https://www.google.com/search?q={quote_plus(sym + ' PSX news')}")]
+    cols = st.columns(len(links))
+    for col, (label, url) in zip(cols, links):
+        with col:
+            if hasattr(st, "link_button"):
+                st.link_button(label, url, use_container_width=True)
+            else:
+                st.markdown(f"[{label}]({url})")
+    st.caption("Trade se pehle: aaj koi board meeting, nuqsan ki khabar ya PSX ka 'unusual price/volume' notice to nahi? "
+               "(yeh links PSX/Google ke hain, app in ka data nahi parhti)")
 
 def get_signal_class(signal):
     if signal in ("STRONG BUY", "BUY"): return "signal-buy"
@@ -2465,7 +2706,7 @@ st.sidebar.markdown(
     "<div style='font-family:monospace; color:#2563EB; font-size:22px; "
     "font-weight:bold; letter-spacing:1px;'>PSX QUANT ENGINE</div>"
     "<div style='color:#64748B; font-size:11px; margin-bottom:10px;'>"
-    "Quantitative Decision Support · v9.0.3</div>", unsafe_allow_html=True)
+    "Quantitative Decision Support · v9.3</div>", unsafe_allow_html=True)
 
 _prov_slot = st.sidebar.container()   # v8.9: filled at the END of the script, after all fetches
 
@@ -2578,6 +2819,16 @@ with tab_dash:
 
         _render_data_quality_banner(result)
         show_stale_data_warning(freshness_status, freshness_warning)
+        _cst = (result.get("circuit") or {}).get("state", "NORMAL")
+        if _cst != "NORMAL":
+            st.error(f"🔒 **{_cst}** ({result['circuit']['chg_pct']:+.1f}%) — aaj ka signal/plan bharose ke laayak nahi. "
+                     + ("Upper lock mein khareedna practically mumkin nahi (queue)."
+                        if _cst == "UPPER LOCK" else
+                        "Kal dobara lock laga to exit nahi ho paoge aur stop kaam nahi karega (nuqsan ~10% tak)."))
+        if result.get("thin"):
+            _lq = result.get("liquidity", {})
+            st.warning(f"💧 THIN / ILLIQUID — 20-din average turnover ~PKR {(_lq.get('turnover_avg') or 0)/1e6:.2f}M, "
+                       f"avg volume ~{int(_lq.get('avg_volume') or 0):,} shares. Bechna mushkil ya mehnga ho sakta hai.")
 
         recon = result.get("reconciliation", {})
         if recon.get("mismatch"):
@@ -2611,6 +2862,8 @@ with tab_dash:
             sc = get_signal_class(sig["signal"])
             st.markdown("**Signal**")
             st.markdown(f"<span class='{sc}'>{sig['signal']}</span>", unsafe_allow_html=True)
+            if sig.get("signal_detail") and sig["signal_detail"] != sig["signal"]:
+                st.caption(f"**{sig['signal_detail']}**")
         with col3:
             st.metric("Score", f"{sig['score']}/100", help="Weighted technical score 0-100")
         with col4:
@@ -2640,6 +2893,8 @@ with tab_dash:
         else:
             st.caption("📊 KSE-100: DATA UNAVAILABLE")
 
+        _render_stock_links(result["ticker_display"])
+
         with st.expander("🔍 Why this signal?", expanded=True):
             for r in sig["reasons"]: st.write(r)
 
@@ -2661,13 +2916,20 @@ with tab_dash:
             c2.metric("Stop Loss", round(risk["stop_loss"], 2))
             c3.metric("Target 1", round(risk["target1"], 2))
             c4.metric("Target 2", round(risk["target2"], 2))
-            c5.metric("R:R", f"1:{round(risk['rr1'], 2) if risk['rr1'] else 'N/A'}")
+            c5.metric("R:R", f"1:{round(risk['rr1'], 2) if risk['rr1'] else 'N/A'}" + (" ⚠️" if risk.get("rr_unreal") else ""))
             st.caption(f"🛑 Stop entry se {risk.get('risk_pct', '?')}% neeche · basis: {risk.get('stop_basis', '?')} · "
                        f"aap ka cap: {stop_cap_pct:g}% (sidebar) · "
                        f"{round(risk['stop_atr'], 1) if risk.get('stop_atr') is not None else '?'} ATR door")
             if risk.get("stop_noise"):
                 st.warning("🔔 Tight stop: stop 1 ATR se kam door hai — roz ki normal hilna-julna hi isay hit kar sakta hai "
                            "(whipsaw). Cap barhao ya entry zone mein (neeche) lo.")
+            if risk.get("rr_unreal"):
+                st.warning("⚠️ **Unrealistic R:R (Tight Stop / Volatile)** — " + ", ".join(risk.get("unreal_why", []))
+                           + ". Is R:R par bharosa mat karo: tight stop roz ke normal hilne se hit ho jata hai.")
+            if risk.get("gap_risk"):
+                st.error("🔻 " + risk["gap_note"])
+            st.caption(f"📏 Kal ka circuit band (±10%): {risk['lock_down']:.2f} – {risk['lock_up']:.2f}"
+                       + (f" · pichle 20 din mein {risk['lock_days_20']} lock-level din" if risk.get("lock_days_20") else ""))
             z1, z2, z3 = st.columns(3)
             _dz = _fmt_zone(risk.get("dip_low"), risk.get("dip_high"))
             _bz = _fmt_zone(risk.get("brk_low"), risk.get("brk_high"))
@@ -2676,8 +2938,10 @@ with tab_dash:
             z2.metric("🟣 Buy on Breakout (upar jaye to)", _bz or "—",
                       help="Resistance ke upar volume ke saath close ho to entry.")
             z3.metric("R:R inside zone",
-                      " / ".join([f"dip {risk['rr_dip']:.2f}" if risk.get("rr_dip") else "dip —",
-                                  f"brk {risk['rr_brk']:.2f}" if risk.get("rr_brk") else "brk —"]))
+                      " / ".join([(f"dip >{UNREAL_RR:g} ⚠️" if risk.get("rr_dip_unreal") else f"dip {risk['rr_dip']:.2f}")
+                                  if risk.get("rr_dip") else "dip —",
+                                  (f"brk >{UNREAL_RR:g} ⚠️" if risk.get("rr_brk_unreal") else f"brk {risk['rr_brk']:.2f}")
+                                  if risk.get("rr_brk") else "brk —"]))
             _dp = result.get("display_price")
             if (result.get("display_price_source") == "psx_official_live" and _dp
                     and abs(_dp / risk["entry"] - 1) > 0.005):
@@ -2691,7 +2955,8 @@ with tab_dash:
         proj = result["projection"]
         if proj["direction"] != "NEUTRAL":
             dir_emoji = "📈" if proj["direction"] == "UP" else "📉"
-            st.info(f"{dir_emoji} **Technical Projection ({proj['direction']}):** {proj['label']}")
+            st.info(f"{dir_emoji} **Technical Projection ({proj['direction']}):** {proj['label']}"
+                    + ("  ·  ⚠️ lock/shock din: projection unreliable" if _cst != "NORMAL" else ""))
             st.caption(proj["note"])
 
         if result["penny"]["is_penny"]:
@@ -2707,11 +2972,19 @@ with tab_dash:
         e1, e2 = st.columns([1, 3])
         show_macd = e1.checkbox("MACD", value=False)
         chart_bars = e2.select_slider("Chart window (trading days)", options=[60, 90, 120, 180, 250], value=120)
+        try:
+            _pth = build_projection_path(result)
+        except Exception:
+            _pth = None
+        if _pth:
+            st.caption("🧭 **Technical Path (estimate):** " + " → ".join(_pth["labels"])
+                       + f" · ±1σ band ≈ ±{_pth['sigma']:.2f} PKR/din × √din")
         st.plotly_chart(build_chart(result, show_bb, show_sma200, show_sr, show_rsi, show_macd,
                                     show_zones, chart_bars), use_container_width=True)
-        st.caption("📉 **Projection line** trend ki direction follow karti hai (technical estimate, guarantee nahi). "
-                   "🟥/🟩 shaded band = resistance/support **zone** (kitni baar price wahan se palta). "
-                   "🔵 Buy dip · 🟣 Buy breakout = entry ranges. Weekend/holiday gaps hata diye gaye hain.")
+        st.caption("🧭 **Technical Path** = 2-3 marhale ka andaza (dip/retest → target, ya bounce → support). Shaded cone "
+                   "= ±1σ volatility band: agar volatility isi tarah rahi to price ~68% waqt is band ke andar rehti hai — "
+                   "yeh direction ya target ki guarantee nahi. Lock/shock din par path chhupa diya jata hai. "
+                   "🟥/🟩 band = resistance/support zone · 🔵 Buy dip · 🟣 Buy breakout = entry ranges.")
 
         with st.expander("📖 Indicator Explanations"):
             st.markdown(f"**SMA20:** {get_indicator_explanation('SMA20')} (Current: {round(last['SMA20'],2)})")
@@ -2791,6 +3064,11 @@ with tab_screener:
     if include_penny:
         st.caption("⚠️ Penny stocks: high volatility, liquidity risk, false breakouts")
 
+    hide_thin = st.checkbox("Hide illiquid / THIN stocks", value=True,
+        help=f"20-din average turnover < PKR {THIN_TURNOVER_PKR/1e6:g}M ya avg volume < {THIN_AVG_VOLUME:,} shares. "
+             "Aise stocks mein entry/exit mehnga ya na-mumkin ho sakta hai. "
+             "Note: PSX data na chale to yfinance ka volume kam/ghalat ho sakta hai.")
+
     min_conf = st.multiselect("Min Confidence",
         ["HIGH", "MEDIUM", "LOW"],
         default=[], help="Sirf in confidence levels ke stocks dikhao")
@@ -2800,7 +3078,7 @@ with tab_screener:
         with a1:
             category_filter = st.multiselect("Category",
                 ["LARGE-LIKE (proxy)", "MID-LIKE (proxy)", "SMALL-LIKE (proxy)",
-                 "LOW-PRICE (proxy)", "MICRO (proxy)"], default=[])
+                 "LOW-PRICE (proxy)", "MICRO (proxy)", "THIN / ILLIQUID"], default=[])
         with a2:
             breakout_filter = st.multiselect("Breakout Status",
                 ["CONFIRMED BREAKOUT", "EXTENDED BREAKOUT",
@@ -2879,6 +3157,10 @@ with tab_screener:
         if not include_penny and _has("Penny"):
             penny_mask = view["Penny"].notna() & (view["Penny"] != "N/A")
             view = view[~penny_mask]
+        _thin_hidden = 0
+        if hide_thin and _has("_thin"):
+            _tm = view["_thin"].fillna(False).astype(bool)
+            _thin_hidden = int(_tm.sum()); view = view[~_tm]
         if min_conf and _has("Confidence"):
             view = view[view["Confidence"].isin(min_conf)]
         if category_filter and _has("Cap Size"):
@@ -2904,6 +3186,8 @@ with tab_screener:
 
         total_scanned = len(df_s)
         penny_count = len(view[view["Penny"].notna() & (view["Penny"] != "N/A")]) if "Penny" in view.columns else 0
+        if _thin_hidden:
+            st.caption(f"💧 {_thin_hidden} THIN / ILLIQUID stocks chhupaye gaye (checkbox 'Hide illiquid' se wapas dikha sakte ho).")
         st.caption(f"📊 Showing **{len(view)}** of {total_scanned} scanned"
             + (f" ({penny_count} penny stocks)" if include_penny and penny_count > 0 else ""))
         st.caption("ℹ️ **Confidence** = data quality + signal reliability. "
@@ -3403,6 +3687,10 @@ with tab_top:
         else:
             picks = categorize_top_picks(df_s, penny_threshold=penny_threshold,
                 rvol_threshold=rvol_threshold)
+            _ex = picks.get("excluded") or {}
+            if any(_ex.values()):
+                st.caption(f"🛡️ Top Picks se hataye gaye: THIN/illiquid {_ex.get('thin', 0)}, unrealistic R:R {_ex.get('unreal_rr', 0)}, "
+                           f"lock/shock din {_ex.get('circuit', 0)}.")
             if picks.get("moved"):
                 st.caption("ℹ️ Har stock sirf ek category mein (Hold > Swing > Day). Day se hataye: "
                            + ", ".join(sorted(set(picks["moved"]))))
